@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SMAX Respostas ADM - TJSP
 // @namespace    https://github.com/rsalvessap/SMAX-Respostas
-// @version      1.39
+// @version      1.40
 // @description  [ADM] Módulo de respostas para o SMAX TJSP — versão de desenvolvimento
 // @author       rsalvessap
 // @match        https://suporte.tjsp.jus.br/saw/*
@@ -34,7 +34,7 @@
   const SMAX_SB_URL = 'https://rlcbmrjkojopipiwpktf.supabase.co';
   const SMAX_SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJsY2Jtcmprb2pvcGlwaXdwa3RmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg3MzI0MTksImV4cCI6MjA5NDMwODQxOX0.Ha4xRbFvbgb2yO64ga3dV8KrNGRgbV7zWFXc5bYHdeQ';
 
-  const SMAX_TOOLKIT_VERSION = '1.39';
+  const SMAX_TOOLKIT_VERSION = '1.40';
   const SMAX_TENANT_ID = '213963628';
   console.log('%c[SMAX Respostas ADM] v' + SMAX_TOOLKIT_VERSION + ' carregado', 'color:#f59e0b;font-weight:bold;font-size:13px;');
 
@@ -5712,6 +5712,8 @@
         canvas.width = width;
         canvas.height = height;
         const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#ffffff'; // JPEG não tem transparência: sem isso o fundo fica preto
+        ctx.fillRect(0, 0, width, height);
         ctx.drawImage(img, 0, 0, width, height);
         resolve(canvas.toDataURL('image/jpeg', QUALITY));
       };
@@ -5722,25 +5724,65 @@
     // Adiciona suporte a colar imagem (base64 inline) em qualquer editor contenteditable.
     // Imagens são comprimidas via canvas antes de inserir para evitar payloads enormes.
     const addImagePasteHandler = (editor, onInput) => {
-      if (!editor) return;
+      if (!editor || editor.dataset.smaxImgPaste === '1') return;
+      editor.dataset.smaxImgPaste = '1';
       editor.addEventListener('paste', e => {
-        const items = e.clipboardData?.items;
-        if (!items) return;
-        for (const item of items) {
-          if (item.type.startsWith('image/')) {
-            e.preventDefault();
-            const file = item.getAsFile();
-            if (!file) continue;
-            const reader = new FileReader();
-            reader.onload = async (ev) => {
-              const compressed = await compressImageToDataUrl(ev.target.result);
-              document.execCommand('insertImage', false, compressed);
-              if (onInput) onInput();
-            };
-            reader.readAsDataURL(file);
-            return;
-          }
+        const dt = e.clipboardData;
+        if (!dt) return;
+        const imgItem = Array.from(dt.items || []).find(it => it.kind === 'file' && (it.type || '').startsWith('image/'));
+        if (!imgItem) return; // sem imagem: colagem normal do navegador
+
+        // Conteúdo misto (texto + imagem, ex.: trecho do Word/Outlook) segue a colagem padrão,
+        // senão o texto seria trocado pela "foto" do trecho que o Office coloca no clipboard.
+        const html = dt.getData('text/html') || '';
+        if (html) {
+          try {
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            if ((doc.body?.textContent || '').trim()) return;
+          } catch {}
         }
+
+        const file = imgItem.getAsFile();
+        if (!file) return;
+        e.preventDefault();
+
+        // Guarda a posição do cursor ANTES do processamento assíncrono (leitura + compressão)
+        const sel = window.getSelection();
+        let range = null;
+        if (sel && sel.rangeCount && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+          range = sel.getRangeAt(0).cloneRange();
+        }
+
+        const reader = new FileReader();
+        reader.onload = async (ev) => {
+          const compressed = await compressImageToDataUrl(ev.target.result);
+          if (!editor.isConnected) return;
+          editor.focus();
+          const s2 = window.getSelection();
+          if (!range || !editor.contains(range.commonAncestorContainer)) {
+            range = document.createRange();
+            range.selectNodeContents(editor);
+            range.collapse(false); // fim do editor
+          }
+          s2.removeAllRanges();
+          s2.addRange(range);
+          let ok = false;
+          try { ok = document.execCommand('insertImage', false, compressed); } catch {}
+          if (!ok) {
+            const img = document.createElement('img');
+            img.src = compressed;
+            range.deleteContents();
+            range.insertNode(img);
+            range.setStartAfter(img);
+            range.collapse(true);
+            s2.removeAllRanges();
+            s2.addRange(range);
+            editor.dispatchEvent(new Event('input', { bubbles: true })); // execCommand já dispara 'input'
+          }
+          if (onInput) onInput();
+        };
+        reader.onerror = () => console.warn('[SMAX] Falha ao ler imagem colada.');
+        reader.readAsDataURL(file);
       });
     };
 
@@ -9340,6 +9382,7 @@
       const solEditor = backdrop.querySelector('#smax-resp-solution-editor');
       if (solEditor) {
         solEditor.addEventListener('input', updateSendButton);
+        addImagePasteHandler(solEditor); // colar prints/imagens no campo de solução
         // Salvar seleção ao mudar (para restaurar ao usar controles da toolbar)
         document.addEventListener('selectionchange', () => {
           const sel = window.getSelection();
@@ -9981,6 +10024,7 @@
       const newDiscEditor  = backdrop.querySelector('#smax-resp-new-disc-editor');
       const newDiscSendBtn = backdrop.querySelector('#smax-resp-new-disc-send');
       const newDiscStatus  = backdrop.querySelector('#smax-resp-new-disc-status');
+      addImagePasteHandler(newDiscEditor); // colar prints/imagens na nova discussão
 
       if (newDiscSendBtn && newDiscEditor) {
         const setDiscStatus = (msg, color) => {
