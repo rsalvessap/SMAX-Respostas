@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         SMAX Respostas ADM - TJSP
 // @namespace    https://github.com/rsalvessap/SMAX-Respostas
-// @version      1.40
+// @version      1.41
 // @description  [ADM] Módulo de respostas para o SMAX TJSP — versão de desenvolvimento
 // @author       rsalvessap
 // @match        https://suporte.tjsp.jus.br/saw/*
@@ -34,7 +34,7 @@
   const SMAX_SB_URL = 'https://rlcbmrjkojopipiwpktf.supabase.co';
   const SMAX_SB_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJsY2Jtcmprb2pvcGlwaXdwa3RmIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg3MzI0MTksImV4cCI6MjA5NDMwODQxOX0.Ha4xRbFvbgb2yO64ga3dV8KrNGRgbV7zWFXc5bYHdeQ';
 
-  const SMAX_TOOLKIT_VERSION = '1.40';
+  const SMAX_TOOLKIT_VERSION = '1.41';
   const SMAX_TENANT_ID = '213963628';
   console.log('%c[SMAX Respostas ADM] v' + SMAX_TOOLKIT_VERSION + ' carregado', 'color:#f59e0b;font-weight:bold;font-size:13px;');
 
@@ -5723,68 +5723,92 @@
 
     // Adiciona suporte a colar imagem (base64 inline) em qualquer editor contenteditable.
     // Imagens são comprimidas via canvas antes de inserir para evitar payloads enormes.
+    // Colar imagem (print, captura, "copiar imagem") nos editores contenteditable do HUD.
+    // O listener fica na FASE DE CAPTURA do window e é registrado quando o script carrega
+    // (@run-at document-start), ANTES dos scripts do SMAX. Assim nenhum listener de colagem
+    // da própria página (que pode parar a propagação ou tratar o colar por conta própria)
+    // impede o tratamento — era isso que fazia a colagem funcionar só "às vezes".
+    const _imgPasteEditors = new Map(); // editor -> onInput
     const addImagePasteHandler = (editor, onInput) => {
-      if (!editor || editor.dataset.smaxImgPaste === '1') return;
-      editor.dataset.smaxImgPaste = '1';
-      editor.addEventListener('paste', e => {
-        const dt = e.clipboardData;
-        if (!dt) return;
-        const imgItem = Array.from(dt.items || []).find(it => it.kind === 'file' && (it.type || '').startsWith('image/'));
-        if (!imgItem) return; // sem imagem: colagem normal do navegador
+      if (!editor) return;
+      for (const ed of [..._imgPasteEditors.keys()]) if (!ed.isConnected) _imgPasteEditors.delete(ed);
+      _imgPasteEditors.set(editor, onInput || null);
+    };
 
-        // Conteúdo misto (texto + imagem, ex.: trecho do Word/Outlook) segue a colagem padrão,
-        // senão o texto seria trocado pela "foto" do trecho que o Office coloca no clipboard.
-        const html = dt.getData('text/html') || '';
-        if (html) {
-          try {
-            const doc = new DOMParser().parseFromString(html, 'text/html');
-            if ((doc.body?.textContent || '').trim()) return;
-          } catch {}
+    const handleImagePaste = (e) => {
+      const target = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+      if (!target) return;
+      let editor = null;
+      for (const ed of _imgPasteEditors.keys()) {
+        if (ed.isConnected && (ed === target || ed.contains(target))) { editor = ed; break; }
+      }
+      if (!editor) return; // colagem fora dos nossos editores: não interfere
+
+      const dt = e.clipboardData;
+      if (!dt) return;
+      const items = Array.from(dt.items || []);
+      const imgItem = items.find(it => it.kind === 'file' && (it.type || '').startsWith('image/'));
+      const file = imgItem ? imgItem.getAsFile()
+        : Array.from(dt.files || []).find(f => (f.type || '').startsWith('image/')) || null;
+      if (!file) return; // sem imagem: colagem normal do navegador
+
+      // Conteúdo misto (texto + imagem, ex.: trecho do Word/Outlook) segue a colagem padrão,
+      // senão o texto seria trocado pela "foto" do trecho que o Office coloca no clipboard.
+      const html = dt.getData('text/html') || '';
+      if (html) {
+        try {
+          const doc = new DOMParser().parseFromString(html, 'text/html');
+          if ((doc.body?.textContent || '').trim()) return;
+        } catch {}
+      }
+
+      // A partir daqui a colagem é nossa: ninguém mais (nem o SMAX) processa este evento.
+      e.preventDefault();
+      e.stopImmediatePropagation();
+
+      // Guarda a posição do cursor ANTES do processamento assíncrono (leitura + compressão)
+      const sel = window.getSelection();
+      let range = null;
+      if (sel && sel.rangeCount && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
+        range = sel.getRangeAt(0).cloneRange();
+      }
+      const onInput = _imgPasteEditors.get(editor);
+
+      const reader = new FileReader();
+      reader.onload = async (ev) => {
+        let src = ev.target.result;
+        try { src = await compressImageToDataUrl(src); } catch {}
+        if (!editor.isConnected) return;
+        editor.focus();
+        const s2 = window.getSelection();
+        if (!range || !editor.contains(range.commonAncestorContainer)) {
+          range = document.createRange();
+          range.selectNodeContents(editor);
+          range.collapse(false); // fim do editor
         }
-
-        const file = imgItem.getAsFile();
-        if (!file) return;
-        e.preventDefault();
-
-        // Guarda a posição do cursor ANTES do processamento assíncrono (leitura + compressão)
-        const sel = window.getSelection();
-        let range = null;
-        if (sel && sel.rangeCount && editor.contains(sel.getRangeAt(0).commonAncestorContainer)) {
-          range = sel.getRangeAt(0).cloneRange();
-        }
-
-        const reader = new FileReader();
-        reader.onload = async (ev) => {
-          const compressed = await compressImageToDataUrl(ev.target.result);
-          if (!editor.isConnected) return;
-          editor.focus();
-          const s2 = window.getSelection();
-          if (!range || !editor.contains(range.commonAncestorContainer)) {
-            range = document.createRange();
-            range.selectNodeContents(editor);
-            range.collapse(false); // fim do editor
-          }
+        s2.removeAllRanges();
+        s2.addRange(range);
+        const imgsAntes = editor.querySelectorAll('img').length;
+        let ok = false;
+        try { ok = document.execCommand('insertImage', false, src); } catch {}
+        if (!ok || editor.querySelectorAll('img').length <= imgsAntes) {
+          const img = document.createElement('img');
+          img.src = src;
+          range.deleteContents();
+          range.insertNode(img);
+          range.setStartAfter(img);
+          range.collapse(true);
           s2.removeAllRanges();
           s2.addRange(range);
-          let ok = false;
-          try { ok = document.execCommand('insertImage', false, compressed); } catch {}
-          if (!ok) {
-            const img = document.createElement('img');
-            img.src = compressed;
-            range.deleteContents();
-            range.insertNode(img);
-            range.setStartAfter(img);
-            range.collapse(true);
-            s2.removeAllRanges();
-            s2.addRange(range);
-            editor.dispatchEvent(new Event('input', { bubbles: true })); // execCommand já dispara 'input'
-          }
-          if (onInput) onInput();
-        };
-        reader.onerror = () => console.warn('[SMAX] Falha ao ler imagem colada.');
-        reader.readAsDataURL(file);
-      });
+          ok = false;
+        }
+        if (!ok) editor.dispatchEvent(new Event('input', { bubbles: true })); // execCommand já dispara 'input'
+        if (onInput) onInput();
+      };
+      reader.onerror = () => console.warn('[SMAX] Falha ao ler imagem colada.');
+      reader.readAsDataURL(file);
     };
+    window.addEventListener('paste', handleImagePaste, true);
 
     // Painel de anexos do ResponseHUD
     let attachFetchSeq = 0;
